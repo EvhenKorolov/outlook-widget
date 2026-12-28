@@ -1,0 +1,23 @@
+[package]
+name = "outlook-widget"
+version = "0.1.0"
+edition = "2021"
+description = "Виджет рабочего стола с новыми письмами Outlook"
+
+[dependencies]
+windows = { version = "0.62", features = [
+  "ApplicationModel", "Foundation", "Foundation_Collections",
+  "UI_Notifications", "UI_Notifications_Management",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
+  "Win32_System_LibraryLoader", "Win32_System_Registry",
+  "Win32_System_Threading", "Win32_System_Time",
+  "Win32_UI_Accessibility", "Win32_UI_HiDpi",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+windows-numerics = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
