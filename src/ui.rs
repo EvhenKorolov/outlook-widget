@@ -14,8 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
 /// Размер карточки и поле под тень вокруг неё, в точках при 96 DPI.
-pub const W: i32 = 380;
-pub const H: i32 = 210;
+/// Ширина та же, что у виджета MultiRDP, чтобы они ровно стояли рядом.
+pub const W: i32 = 270;
+pub const H: i32 = 232;
 pub const M: i32 = 22;
 const RADIUS: f32 = 30.0;
 
@@ -30,9 +31,9 @@ pub enum Button { Older, Newer, Open, Close }
 
 const BUTTONS: [(Button, RECT); 4] = [
     (Button::Close, RECT { left: W - 42, top: 14, right: W - 14, bottom: 42 }),
-    (Button::Older, RECT { left: 16, top: H - 48, right: 48, bottom: H - 16 }),
-    (Button::Newer, RECT { left: 104, top: H - 48, right: 136, bottom: H - 16 }),
-    (Button::Open, RECT { left: W - 160, top: H - 48, right: W - 16, bottom: H - 16 }),
+    (Button::Older, RECT { left: 14, top: H - 46, right: 46, bottom: H - 14 }),
+    (Button::Newer, RECT { left: 90, top: H - 46, right: 122, bottom: H - 14 }),
+    (Button::Open, RECT { left: W - 140, top: H - 46, right: W - 14, bottom: H - 14 }),
 ];
 
 pub fn hit(x: i32, y: i32) -> Option<Button> {
@@ -225,17 +226,17 @@ impl Renderer {
         let sender = view.mails.get(view.index).map_or("", |m| &m.sender);
         p.avatar(sender, 16.0, 16.0, 42.0)?;
         if let Some(m) = view.mails.get(view.index) {
-            p.text(&m.sender, [70.0, 15.0 + dy, right - 138.0, 36.0], 15.5, 650, a, LEFT)?;
-            p.text(&m.time, [right - 136.0, 15.0, right - 50.0, 36.0], 12.0, 400, 0.72 * a, RIGHT)?;
-            p.text(&m.subject, [70.0, 36.0 + dy, right - 50.0, 57.0], 13.5, 600, 0.88 * a, LEFT)?;
-            p.paragraph(&m.body, [20.0, 70.0 + dy, right - 20.0, h - 56.0], 13.5, 0.9 * a)?;
+            p.text(&m.sender, [68.0, 16.0 + dy, right - 48.0, 37.0], 15.5, 650, a, LEFT)?;
+            p.text(&m.time, [68.0, 37.0 + dy, right - 48.0, 55.0], 12.0, 400, 0.72 * a, LEFT)?;
+            p.text(&m.subject, [18.0, 65.0 + dy, right - 18.0, 84.0], 13.5, 600, 0.88 * a, LEFT)?;
+            p.paragraph(&m.body, [18.0, 86.0, right - 18.0, h - 54.0], dy, 13.5, 0.9 * a)?;
         } else {
-            p.text("Письма Outlook", [70.0, 26.0, right - 50.0, 48.0], 15.5, 650, a, LEFT)?;
+            p.text("Письма Outlook", [68.0, 26.0, right - 48.0, 48.0], 15.5, 650, a, LEFT)?;
             p.paragraph(match view.status {
                 Status::Ok => "Новых писем пока нет. Как только придёт письмо, оно появится здесь.",
                 Status::NoAccess => "Нет доступа к уведомлениям. Разрешите его: Параметры Windows → Конфиденциальность и защита → Уведомления.",
                 Status::Failed => "Не удалось прочитать уведомления Windows. Повторяю попытку…",
-            }, [20.0, 74.0, right - 20.0, h - 56.0], 13.5, 0.85 * a)?;
+            }, [18.0, 74.0, right - 18.0, h - 56.0], 0.0, 13.5, 0.85 * a)?;
         }
 
         let many = view.mails.len() > 1;
@@ -250,7 +251,7 @@ impl Renderer {
         }
         if many {
             p.text(&format!("{} / {}", view.mails.len() - view.index, view.mails.len()),
-                [48.0, h - 48.0, 104.0, h - 16.0], 12.5, 500, 0.8, CENTER)?;
+                [46.0, h - 46.0, 90.0, h - 14.0], 12.5, 500, 0.8, CENTER)?;
         }
         Ok(())
     }
@@ -280,7 +281,6 @@ fn palette(sender: &str) -> ([f32; 3], [f32; 3]) {
 }
 
 const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
-const RIGHT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 const FONT: PCWSTR = w!("Segoe UI Variable Text");
 
@@ -319,12 +319,11 @@ impl Painter<'_> {
         Ok(())
     }
 
-    /// Текст с переносами; что не влезло по высоте, заменяется многоточием.
-    unsafe fn paragraph(&self, t: &str, r: [f32; 4], size: f32, a: f32) -> Result<()> {
+    /// Текст с переносами; что не влезло по высоте, заменяется многоточием. `dy` — сдвиг анимации.
+    unsafe fn paragraph(&self, t: &str, r: [f32; 4], dy: f32, size: f32, a: f32) -> Result<()> {
         let f = self.format(size, 400)?;
         let chars: Vec<char> = t.chars().collect();
-        // Высота считается без сдвига анимации, иначе число строк прыгало бы.
-        let (w, h) = (r[2] - r[0], H as f32 - 56.0 - 70.0);
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
         let build = |n: usize| -> Result<(IDWriteTextLayout, bool)> {
             let mut s: String = chars[..n].iter().collect();
             if n < chars.len() { s.truncate(s.trim_end().len()); s.push('…'); }
@@ -343,7 +342,7 @@ impl Painter<'_> {
             }
             layout = build(lo)?.0;
         }
-        self.rt.DrawTextLayout(at(r[0], r[1]), &layout, &self.brush([self.ink; 3], a)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        self.rt.DrawTextLayout(at(r[0], r[1] + dy), &layout, &self.brush([self.ink; 3], a)?, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         Ok(())
     }
 
@@ -418,7 +417,7 @@ mod tests {
     fn buttons_hit_only_their_area() {
         assert!(hit(W - 28, 28) == Some(Button::Close));
         assert!(hit(30, H - 30) == Some(Button::Older));
-        assert!(hit(120, H - 30) == Some(Button::Newer));
+        assert!(hit(106, H - 30) == Some(Button::Newer));
         assert!(hit(W - 80, H - 30) == Some(Button::Open));
         assert!(hit(W / 2, 90).is_none());
     }
@@ -451,9 +450,9 @@ mod tests {
             crate::mail::sample("Анна Смирнова", "Макеты к пятнице", "Привет! Отправляю обновлённые макеты главной страницы. Посмотри, пожалуйста, до пятницы: особенно интересен второй вариант с крупным заголовком. Если всё в порядке, в понедельник отдаём в разработку, а я пока подготовлю мобильную версию и иконки, и ещё соберу список вопросов к команде."),
             crate::mail::sample("Bank", "Выписка за декабрь с очень длинной темой, которая не помещается", "Ваша выписка готова."),
         ];
-        let states: [(&str, bool, &[Mail], usize, Option<f32>, u32); 7] = [
+        let states: [(&str, bool, &[Mail], usize, Option<f32>, u32); 8] = [
             ("light", false, &mails, 0, None, 96), ("dark", true, &mails, 1, None, 96),
-            ("empty", false, &[], 0, None, 96), ("wave", false, &mails[..1], 0, Some(0.55), 96),
+            ("empty", false, &[], 0, None, 96), ("denied", true, &[], 0, None, 96), ("wave", false, &mails[..1], 0, Some(0.55), 96),
             ("hidpi", true, &mails, 0, None, 168),
             ("doc_light", false, &mails, 0, None, 96), ("doc_dark", true, &mails, 0, None, 96),
         ];
@@ -467,7 +466,7 @@ mod tests {
                 assert!(r.accept_background(&mut s, true));
                 assert!(!r.accept_background(&mut s, false));
                 assert_eq!(r.dark_goal, dark as i32 as f32);
-                let view = View { mails, index, status: Status::Ok };
+                let view = View { mails, index, status: if name == "denied" { Status::NoAccess } else { Status::Ok } };
                 r.compose(&mut s, &view);
                 r.shown_at = Instant::now() - Duration::from_secs(5);
                 r.wave = wave.map(|t| Instant::now() - Duration::from_secs_f32(t));
