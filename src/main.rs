@@ -2,6 +2,7 @@
 mod glass;
 mod mail;
 mod outlook;
+mod position;
 mod settings;
 mod ui;
 
@@ -10,7 +11,7 @@ use outlook::Outlook;
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 use ui::{hit, Button, Renderer, H, M, W};
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +33,8 @@ const CMD_TOPMOST: usize = 4;
 const CMD_AUTOSTART: usize = 5;
 const CMD_EXIT: usize = 6;
 const CMD_LEVEL: usize = 10; // 10, 11, 12: уровни прозрачности
+const CMD_PIN: usize = 20; // 20 — свободно, 21..=28 — места из position::NAMES
+const CMD_LOCK: usize = 30;
 
 struct App {
     renderer: Renderer,
@@ -87,7 +90,7 @@ fn main() -> Result<()> {
         // Без этого виджет снимал бы сам себя вместо фона за ним.
         let see_through = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
         app(|a| a.renderer.see_through = see_through);
-        place(hwnd);
+        position::restore(hwnd);
         add_tray(hwnd);
         render(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -121,10 +124,6 @@ fn topmost() -> bool { settings::get("Topmost").unwrap_or(1) != 0 }
 
 fn level() -> usize { settings::get("Glass").unwrap_or(1).clamp(0, 2) as usize }
 
-fn scale(hwnd: HWND, v: i32) -> i32 {
-    v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
-}
-
 /// Рисует кадр, если изменился фон, письмо или идёт анимация,
 /// и назначает следующий: 30 к/с в движении, реже в покое.
 unsafe fn render(hwnd: HWND, force: bool) {
@@ -133,29 +132,6 @@ unsafe fn render(hwnd: HWND, force: bool) {
         renderer.frame(hwnd, &ui::View { mails, index: *index, status: *status }, force)
     });
     if let Some(ms) = next { SetTimer(Some(hwnd), 1, ms, None); }
-}
-
-/// Ставит карточку в точку (x, y); вокруг неё в окне есть поля для тени.
-unsafe fn move_card(hwnd: HWND, x: i32, y: i32) {
-    // Перенос на другой монитор может сменить DPI, поэтому размер задаём вторым вызовом.
-    for flags in [SWP_NOSIZE, SET_WINDOW_POS_FLAGS(0)] {
-        let m = scale(hwnd, M);
-        let _ = SetWindowPos(hwnd, None, x - m, y - m, scale(hwnd, W + 2 * M), scale(hwnd, H + 2 * M),
-            flags | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-
-/// Сохранённое место, если оно ещё на экране, иначе правый нижний угол.
-unsafe fn place(hwnd: HWND) {
-    if let (Some(x), Some(y)) = (settings::get("X"), settings::get("Y")) {
-        if !MonitorFromPoint(POINT { x: x + 40, y: y + 40 }, MONITOR_DEFAULTTONULL).is_invalid() {
-            return move_card(hwnd, x, y);
-        }
-    }
-    let mut area = RECT::default();
-    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut _ as *mut _), Default::default());
-    let gap = scale(hwnd, 16);
-    move_card(hwnd, area.right - scale(hwnd, W) - gap, area.bottom - scale(hwnd, H) - gap);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -177,8 +153,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, y) = point();
             let mut p = POINT { x, y };
             let _ = ScreenToClient(hwnd, &mut p);
-            // Вне кнопок виджет перетаскивается за любое место.
-            return LRESULT(if button_at(p.x, p.y).is_some() { HTCLIENT } else { HTCAPTION } as isize);
+            // Вне кнопок виджет перетаскивается за любое место, если это не запрещено.
+            return LRESULT(if position::locked() || button_at(p.x, p.y).is_some() { HTCLIENT } else { HTCAPTION } as isize);
         }
         WM_LBUTTONUP => {
             let (x, y) = point();
@@ -193,13 +169,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_NCLBUTTONDBLCLK => { app(|a| a.outlook.open()); }
         WM_NCRBUTTONUP | WM_RBUTTONUP => menu(hwnd),
-        WM_EXITSIZEMOVE => {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_ok() {
-                settings::set("X", r.left + scale(hwnd, M));
-                settings::set("Y", r.top + scale(hwnd, M));
-            }
-        }
+        WM_EXITSIZEMOVE => position::dropped(hwnd),
+        // Сменились мониторы, разрешение или панель задач.
+        WM_DISPLAYCHANGE => position::restore(hwnd),
+        WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => position::restore(hwnd),
+        WM_COMMAND => command(hwnd, wp.0 & 0xFFFF),
         WM_DPICHANGED => {
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
@@ -254,6 +228,16 @@ unsafe fn menu(hwnd: HWND) {
     let _ = AppendMenuW(m, check(visible), CMD_WIDGET, w!("Показывать виджет"));
     let _ = AppendMenuW(m, check(topmost()), CMD_TOPMOST, w!("Поверх всех окон"));
     if let Ok(sub) = CreatePopupMenu() {
+        let now = position::anchor();
+        for (i, name) in position::NAMES.iter().enumerate() {
+            let _ = AppendMenuW(sub, check(now == i + 1), CMD_PIN + i + 1, &HSTRING::from(*name));
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(sub, check(now == 0), CMD_PIN, w!("Свободно"));
+        let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Закрепить"));
+    }
+    let _ = AppendMenuW(m, check(position::locked()), CMD_LOCK, w!("Запретить перетаскивание"));
+    if let Ok(sub) = CreatePopupMenu() {
         for (i, name) in [w!("Высокая"), w!("Средняя"), w!("Низкая")].into_iter().enumerate() {
             let _ = AppendMenuW(sub, check(i == level()), CMD_LEVEL + i, name);
         }
@@ -267,10 +251,14 @@ unsafe fn menu(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd); // иначе меню не закроется по клику мимо
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
     let _ = DestroyMenu(m);
-    match cmd.0 as usize {
+    command(hwnd, cmd.0 as usize);
+}
+
+unsafe fn command(hwnd: HWND, cmd: usize) {
+    match cmd {
         CMD_OPEN => { app(|a| a.outlook.open()); }
         CMD_HIDE_OUTLOOK => { app(|a| a.outlook.hide_all()); }
-        CMD_WIDGET => { let _ = ShowWindow(hwnd, if visible { SW_HIDE } else { SW_SHOWNOACTIVATE }); }
+        CMD_WIDGET => { let _ = ShowWindow(hwnd, if IsWindowVisible(hwnd).as_bool() { SW_HIDE } else { SW_SHOWNOACTIVATE }); }
         CMD_TOPMOST => {
             let on = !topmost();
             settings::set("Topmost", on as i32);
@@ -283,6 +271,8 @@ unsafe fn menu(hwnd: HWND) {
             app(|a| a.renderer.level = level());
             render(hwnd, true);
         }
+        c @ CMD_PIN..=28 => position::pin(hwnd, c - CMD_PIN),
+        CMD_LOCK => settings::set("Locked", !position::locked() as i32),
         CMD_EXIT => { let _ = DestroyWindow(hwnd); }
         _ => {}
     }
