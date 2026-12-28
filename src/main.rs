@@ -4,17 +4,21 @@ mod mail;
 mod outlook;
 mod position;
 mod settings;
+mod shortcut;
 mod ui;
+mod update;
 
 use mail::{Changes, Mail, Status};
 use outlook::Outlook;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use ui::{hit, Button, Renderer, H, M, W};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
@@ -25,6 +29,7 @@ const MAX_MAILS: usize = 50;
 const WM_MAIL: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_SHOW_WIDGET: u32 = WM_APP + 3;
+const WM_UPDATE: u32 = WM_APP + 4; // wParam 1: перезапустить сейчас, иначе в удобный момент
 
 const CMD_OPEN: usize = 1;
 const CMD_HIDE_OUTLOOK: usize = 2;
@@ -35,6 +40,12 @@ const CMD_EXIT: usize = 6;
 const CMD_LEVEL: usize = 10; // 10, 11, 12: уровни прозрачности
 const CMD_PIN: usize = 20; // 20 — свободно, 21..=28 — места из position::NAMES
 const CMD_LOCK: usize = 30;
+const CMD_SHORTCUT: usize = 31;
+const CMD_AUTOUPDATE: usize = 32;
+const CMD_UPDATE: usize = 33;
+
+/// После обновления виджет запускается без показа, если был скрыт.
+const QUIET: &str = "--quiet";
 
 struct App {
     renderer: Renderer,
@@ -46,6 +57,7 @@ struct App {
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 static INBOX: Mutex<Vec<(Status, Changes)>> = Mutex::new(Vec::new());
+static RESTART: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 /// Убирает письма и оставляет на экране то же самое, а если убрали его, то соседнее.
@@ -100,8 +112,9 @@ fn main() -> Result<()> {
         position::restore(hwnd);
         add_tray(hwnd);
         render(hwnd, true);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !std::env::args().any(|a| a == QUIET) { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
         SetTimer(Some(hwnd), 1, 33, None);
+        shortcut::first_run();
 
         let hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None,
             Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -112,15 +125,53 @@ fn main() -> Result<()> {
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_MAIL, WPARAM(0), LPARAM(0));
         });
 
+        update::watch(move || {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+        });
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             DispatchMessageW(&msg);
         }
         let _ = UnhookWinEvent(hook);
+        // Окна уже нет, поэтому новая версия не примет нас за второй экземпляр.
+        if RESTART.load(Relaxed) && !relaunch() { app(|a| a.outlook.restore_hidden()); }
         // Direct2D нужно освободить до завершения потока, иначе выход зависает на секунды.
         drop(APP.with(|a| a.borrow_mut().take()));
     }
     Ok(())
+}
+
+static WAS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn relaunch() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut c = std::process::Command::new(exe);
+    c.args(std::env::args_os().skip(1).filter(|a| a != QUIET));
+    if WAS_HIDDEN.load(Relaxed) { c.arg(QUIET); }
+    c.spawn().is_ok()
+}
+
+/// Открыто меню виджета или его сейчас перетаскивают.
+unsafe fn in_use() -> bool {
+    let mut g = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    GetGUIThreadInfo(GetCurrentThreadId(), &mut g).is_ok()
+        && g.flags.0 & (GUI_INMENUMODE.0 | GUI_INMOVESIZE.0 | GUI_POPUPMENUMODE.0) != 0
+}
+
+unsafe fn check_updates(hwnd: HWND) {
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let (text, icon) = match update::run() {
+            Ok(Some(_)) => {
+                let _ = PostMessageW(Some(HWND(target as *mut _)), WM_UPDATE, WPARAM(1), LPARAM(0));
+                return;
+            }
+            Ok(None) => (format!("У вас последняя версия: {}.", update::VERSION), MB_ICONINFORMATION),
+            Err(e) => (format!("Не удалось обновить виджет.\n{}", e.message()), MB_ICONWARNING),
+        };
+        MessageBoxW(None, &HSTRING::from(text), w!("Outlook Widget"), MB_OK | MB_SETFOREGROUND | icon);
+    });
 }
 
 unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
@@ -224,9 +275,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         },
+        WM_UPDATE => {
+            // Сами перезапускаемся, только когда на карточке нет писем: часть из них
+            // могла остаться лишь в памяти. Иначе новая версия включится при следующем запуске.
+            let empty = app(|a| a.mails.is_empty()) == Some(true);
+            if wp.0 == 1 || (empty && !in_use()) {
+                WAS_HIDDEN.store(!IsWindowVisible(hwnd).as_bool(), Relaxed);
+                RESTART.store(true, Relaxed);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
         WM_DESTROY => {
             // Без виджета спрятанное окно было бы не достать, поэтому возвращаем его.
-            app(|a| a.outlook.restore_hidden());
+            // При перезапуске его подхватит новая версия.
+            if !RESTART.load(Relaxed) { app(|a| a.outlook.restore_hidden()); }
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
         }
@@ -262,6 +324,10 @@ unsafe fn menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Прозрачность"));
     }
     let _ = AppendMenuW(m, check(settings::autostart()), CMD_AUTOSTART, w!("Запускать с Windows"));
+    let _ = AppendMenuW(m, check(shortcut::exists()), CMD_SHORTCUT, w!("Ярлык на рабочем столе"));
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(m, check(update::auto()), CMD_AUTOUPDATE, w!("Обновлять автоматически"));
+    let _ = AppendMenuW(m, MF_STRING, CMD_UPDATE, &HSTRING::from(format!("Проверить обновления (сейчас {})", update::VERSION)));
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(m, MF_STRING, CMD_EXIT, w!("Выход"));
     let mut p = POINT::default();
@@ -291,6 +357,9 @@ unsafe fn command(hwnd: HWND, cmd: usize) {
         }
         c @ CMD_PIN..=28 => position::pin(hwnd, c - CMD_PIN),
         CMD_LOCK => settings::set("Locked", !position::locked() as i32),
+        CMD_SHORTCUT => shortcut::set(!shortcut::exists()),
+        CMD_AUTOUPDATE => settings::set("AutoUpdate", !update::auto() as i32),
+        CMD_UPDATE => check_updates(hwnd),
         CMD_EXIT => { let _ = DestroyWindow(hwnd); }
         _ => {}
     }

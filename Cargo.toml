@@ -1,21 +1,26 @@
 [package]
 name = "outlook-widget"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Виджет рабочего стола с новыми письмами Outlook"
 
 [dependencies]
 windows = { version = "0.62", features = [
-  "ApplicationModel", "Foundation", "Foundation_Collections",
+  "ApplicationModel", "Data_Json", "Foundation", "Foundation_Collections",
+  "Security_Cryptography", "Security_Cryptography_Core", "Storage_Streams",
+  "Web_Http", "Web_Http_Filters", "Web_Http_Headers",
   "UI_Notifications", "UI_Notifications_Management",
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
-  "Win32_System_LibraryLoader", "Win32_System_Registry",
+  "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry",
   "Win32_System_Threading", "Win32_System_Time",
   "Win32_UI_Accessibility", "Win32_UI_HiDpi",
   "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.3"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = 3
