@@ -68,6 +68,9 @@ impl Outlook {
         }
     }
 
+    /// Пользователь сейчас работает в Outlook.
+    pub fn in_front(&self) -> bool { self.owns(unsafe { GetForegroundWindow() }) }
+
     pub fn hide(&mut self, h: HWND) {
         if !self.is_main(h) { return; }
         self.hidden.retain(|&x| x != h.0 as isize);

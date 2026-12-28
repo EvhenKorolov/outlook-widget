@@ -6,7 +6,7 @@ mod position;
 mod settings;
 mod ui;
 
-use mail::{Mail, Status};
+use mail::{Changes, Mail, Status};
 use outlook::Outlook;
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
@@ -45,8 +45,15 @@ struct App {
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
-static INBOX: Mutex<Vec<(Status, Vec<Mail>)>> = Mutex::new(Vec::new());
+static INBOX: Mutex<Vec<(Status, Changes)>> = Mutex::new(Vec::new());
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+
+/// Убирает письма и оставляет на экране то же самое, а если убрали его, то соседнее.
+fn forget(mails: &mut Vec<Mail>, index: &mut usize, gone: impl Fn(&Mail) -> bool) {
+    let before = mails.iter().take(*index).filter(|m| !gone(m)).count();
+    mails.retain(|m| !gone(m));
+    *index = before.min(mails.len().saturating_sub(1));
+}
 
 /// Не вызывать внутри замыкания функции, которые синхронно шлют сообщения окну.
 fn app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -100,8 +107,8 @@ fn main() -> Result<()> {
             Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         let target = hwnd.0 as isize;
-        mail::watch(arg("--app").unwrap_or_else(|| "outlook".into()), move |status, mails| {
-            INBOX.lock().unwrap().push((status, mails));
+        mail::watch(arg("--app").unwrap_or_else(|| "outlook".into()), move |status, changes| {
+            INBOX.lock().unwrap().push((status, changes));
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_MAIL, WPARAM(0), LPARAM(0));
         });
 
@@ -138,14 +145,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let point = || (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
     let button_at = |x: i32, y: i32| {
         let dpi = GetDpiForWindow(hwnd) as i32;
-        hit(x * 96 / dpi - M, y * 96 / dpi - M)
+        hit(x * 96 / dpi - M, y * 96 / dpi - M, app(|a| a.mails.len()).unwrap_or(0))
     };
     match msg {
         WM_TIMER => if IsWindowVisible(hwnd).as_bool() { render(hwnd, false) },
         WM_MOVE => render(hwnd, true),
         WM_MOUSEMOVE => {
             let (x, y) = point();
-            app(|a| a.renderer.hover = button_at(x, y));
+            let on = button_at(x, y);
+            app(|a| a.renderer.hover = on);
             render(hwnd, false);
         }
         WM_NCMOUSEMOVE => { app(|a| a.renderer.hover = None); }
@@ -161,6 +169,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match button_at(x, y) {
                 Some(Button::Close) => { let _ = ShowWindow(hwnd, SW_HIDE); }
                 Some(Button::Open) => { app(|a| a.outlook.open()); }
+                Some(b @ (Button::Read | Button::Done)) => { app(|a| {
+                    let Some(key) = a.mails.get(a.index).map(|m| m.key) else { return };
+                    if b == Button::Read { a.outlook.open(); }
+                    forget(&mut a.mails, &mut a.index, |m| m.key == key);
+                    mail::dismiss(key);
+                }); }
                 Some(Button::Older) => { app(|a| a.index = a.index.saturating_sub(1)); }
                 Some(Button::Newer) => { app(|a| if a.index + 1 < a.mails.len() { a.index += 1 }); }
                 None => {}
@@ -184,15 +198,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let batch = std::mem::take(&mut *INBOX.lock().unwrap());
             let got_mail = app(|a| {
                 let mut got = false;
-                for (status, mails) in batch {
+                for (status, Changes { fresh, gone }) in batch {
                     a.status = status;
-                    got |= !mails.is_empty();
-                    a.mails.extend(mails);
+                    got |= !fresh.is_empty();
+                    a.mails.extend(fresh);
+                    // Письмо открыли из уведомления или уведомление убрали: в виджете оно тоже не нужно.
+                    // Быстро погасшее оставляем, если только Outlook не открыт прямо сейчас.
+                    let front = a.outlook.in_front();
+                    forget(&mut a.mails, &mut a.index, |m| gone.iter().any(|g| g.key == m.key && (!g.short || front)));
                 }
                 if got {
                     let extra = a.mails.len().saturating_sub(MAX_MAILS);
                     a.mails.drain(..extra);
-                    a.index = a.mails.len() - 1;
+                    a.index = a.mails.len().saturating_sub(1);
                     a.renderer.splash();
                 }
                 got
@@ -303,4 +321,23 @@ unsafe fn envelope_icon() -> Result<HICON> {
         }
     }
     CreateIcon(None, 32, 32, 1, 32, [0u8; 128].as_ptr(), bgra.as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_keeps_place() {
+        let list = || (0..4).map(|i| { let mut m = mail::sample("A", "B", "C"); m.key.0 = i; m }).collect::<Vec<_>>();
+        let run = |at: usize, gone: &[u32]| {
+            let (mut m, mut i) = (list(), at);
+            forget(&mut m, &mut i, |m| gone.contains(&m.key.0));
+            m.get(i).map(|m| m.key.0)
+        };
+        assert_eq!(run(2, &[0, 1]), Some(2)); // показанное осталось
+        assert_eq!(run(1, &[1]), Some(2)); // вместо убранного следующее
+        assert_eq!(run(3, &[3]), Some(2)); // убрали самое новое
+        assert_eq!(run(1, &[0, 1, 2, 3]), None);
+    }
 }

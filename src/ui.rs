@@ -27,17 +27,29 @@ const WAVE_SECS: f32 = 1.9;
 const FADE_SECS: f32 = 0.45;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Button { Older, Newer, Open, Close }
+pub enum Button { Older, Newer, Open, Read, Done, Close }
 
-const BUTTONS: [(Button, RECT); 4] = [
+const BUTTONS: [(Button, RECT); 6] = [
     (Button::Close, RECT { left: W - 42, top: 14, right: W - 14, bottom: 42 }),
-    (Button::Older, RECT { left: 14, top: H - 46, right: 46, bottom: H - 14 }),
-    (Button::Newer, RECT { left: 90, top: H - 46, right: 122, bottom: H - 14 }),
+    (Button::Older, RECT { left: W - 114, top: 44, right: W - 92, bottom: 66 }),
+    (Button::Newer, RECT { left: W - 36, top: 44, right: W - 14, bottom: 66 }),
+    (Button::Read, RECT { left: 14, top: H - 46, right: W / 2 - 4, bottom: H - 14 }),
+    (Button::Done, RECT { left: W / 2 + 4, top: H - 46, right: W - 14, bottom: H - 14 }),
     (Button::Open, RECT { left: W - 140, top: H - 46, right: W - 14, bottom: H - 14 }),
 ];
 
-pub fn hit(x: i32, y: i32) -> Option<Button> {
-    BUTTONS.iter().find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|b| b.0)
+/// Кнопки, которые есть на карточке при таком числе писем.
+fn buttons(mails: usize) -> impl Iterator<Item = (Button, RECT)> {
+    BUTTONS.into_iter().filter(move |(b, _)| match b {
+        Button::Close => true,
+        Button::Open => mails == 0,
+        Button::Read | Button::Done => mails > 0,
+        Button::Older | Button::Newer => mails > 1,
+    })
+}
+
+pub fn hit(x: i32, y: i32, mails: usize) -> Option<Button> {
+    buttons(mails).find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|b| b.0)
 }
 
 pub struct View<'a> { pub mails: &'a [Mail], pub index: usize, pub status: Status }
@@ -134,7 +146,7 @@ impl Renderer {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let z = 96.0 / dpi as f32;
-            self.hover = hit(((p.x - r.left) as f32 * z) as i32 - M, ((p.y - r.top) as f32 * z) as i32 - M);
+            self.hover = hit(((p.x - r.left) as f32 * z) as i32 - M, ((p.y - r.top) as f32 * z) as i32 - M, view.mails.len());
         }
 
         let changed = self.grab(&mut s, r);
@@ -227,9 +239,9 @@ impl Renderer {
         p.avatar(sender, 16.0, 16.0, 42.0)?;
         if let Some(m) = view.mails.get(view.index) {
             p.text(&m.sender, [68.0, 16.0 + dy, right - 48.0, 37.0], 15.5, 650, a, LEFT)?;
-            p.text(&m.time, [68.0, 37.0 + dy, right - 48.0, 55.0], 12.0, 400, 0.72 * a, LEFT)?;
-            p.text(&m.subject, [18.0, 65.0 + dy, right - 18.0, 84.0], 13.5, 600, 0.88 * a, LEFT)?;
-            p.paragraph(&m.body, [18.0, 86.0, right - 18.0, h - 54.0], dy, 13.5, 0.9 * a)?;
+            p.text(&m.time, [68.0, 37.0 + dy, right - 118.0, 55.0], 12.0, 400, 0.72 * a, LEFT)?;
+            p.text(&m.subject, [18.0, 68.0 + dy, right - 18.0, 86.0], 13.5, 600, 0.88 * a, LEFT)?;
+            p.paragraph(&m.body, [18.0, 87.0, right - 18.0, h - 52.0], dy, 13.5, 0.9 * a)?;
         } else {
             p.text("Письма Outlook", [68.0, 26.0, right - 48.0, 48.0], 15.5, 650, a, LEFT)?;
             p.paragraph(match view.status {
@@ -239,19 +251,17 @@ impl Renderer {
             }, [18.0, 74.0, right - 18.0, h - 56.0], 0.0, 13.5, 0.85 * a)?;
         }
 
-        let many = view.mails.len() > 1;
-        for (b, r) in BUTTONS {
+        for (b, r) in buttons(view.mails.len()) {
             let on = match b {
                 Button::Older => view.index > 0,
                 Button::Newer => view.index + 1 < view.mails.len(),
                 _ => true,
             };
-            if matches!(b, Button::Older | Button::Newer) && !many { continue; }
             p.button(b, r, on, on && self.hover == Some(b))?;
         }
-        if many {
+        if view.mails.len() > 1 {
             p.text(&format!("{} / {}", view.mails.len() - view.index, view.mails.len()),
-                [46.0, h - 46.0, 90.0, h - 14.0], 12.5, 500, 0.8, CENTER)?;
+                [right - 92.0, 44.0, right - 36.0, 66.0], 12.0, 500, 0.8, CENTER)?;
         }
         Ok(())
     }
@@ -388,7 +398,8 @@ impl Painter<'_> {
         self.rt.DrawRoundedRectangle(&rounded(inner, rad - 0.5),
             &self.brush([if light { 0.1 } else { 1.0 }; 3], if light { 0.13 } else { 0.24 } * if on { 1.0 } else { 0.5 })?, 1.0, None);
         let a = if on { 0.92 } else { 0.35 };
-        if b == Button::Open { return self.text("Открыть Outlook", e, 13.0, 600, a, CENTER); }
+        let name = match b { Button::Open => "Открыть Outlook", Button::Read => "Прочитать", Button::Done => "Закрыть", _ => "" };
+        if !name.is_empty() { return self.text(name, e, 13.0, 600, a, CENTER); }
         let ink = self.brush([self.ink; 3], a)?;
         let (cx, cy) = ((e[0] + e[2]) / 2.0, (e[1] + e[3]) / 2.0);
         let line = |x0, y0, x1, y1| self.rt.DrawLine(at(cx + x0, cy + y0), at(cx + x1, cy + y1), &ink, 1.7, None);
@@ -415,11 +426,15 @@ mod tests {
 
     #[test]
     fn buttons_hit_only_their_area() {
-        assert!(hit(W - 28, 28) == Some(Button::Close));
-        assert!(hit(30, H - 30) == Some(Button::Older));
-        assert!(hit(106, H - 30) == Some(Button::Newer));
-        assert!(hit(W - 80, H - 30) == Some(Button::Open));
-        assert!(hit(W / 2, 90).is_none());
+        for n in 0..3 { assert!(hit(W - 28, 28, n) == Some(Button::Close)); }
+        assert!(hit(W - 80, H - 30, 0) == Some(Button::Open));
+        assert!(hit(60, H - 30, 0).is_none());
+        assert!(hit(60, H - 30, 1) == Some(Button::Read));
+        assert!(hit(W - 60, H - 30, 1) == Some(Button::Done));
+        assert!(hit(W - 25, 55, 1).is_none());
+        assert!(hit(W - 25, 55, 2) == Some(Button::Newer));
+        assert!(hit(W - 100, 55, 2) == Some(Button::Older));
+        assert!(hit(W / 2, 120, 2).is_none());
     }
 
     /// Искусственные обои: цветные пятна и полосы, на которых видно преломление.
